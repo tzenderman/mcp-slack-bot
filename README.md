@@ -16,7 +16,7 @@ hard parts (the `files_upload_v2` external-upload flow, retries, pagination) are
 | Tool | What it does |
 |---|---|
 | `slack_send_message(channel_id, text, thread_ts?, username?, icon_emoji?)` | Post as the bot; optional per-message display name (e.g. "JP Support Agent"). |
-| `slack_upload_files(channel_id, file_urls[], thread_ts?, initial_comment?)` | Download URLs and upload as Slack files that never expire. |
+| `slack_upload_files(channel_id, file_urls[], thread_ts?, initial_comment?)` | Download URLs and upload as Slack files that never expire. Large images are downscaled (~2048px, JPEG q85) for reliable transfer. |
 | `slack_read_thread(channel_id, thread_ts)` | Read a thread's parent + all replies. |
 | `slack_read_dm(channel_id, oldest?, limit?)` | Read recent DM/channel history (PA inbound polling). |
 | `slack_search_users(query)` | Resolve users by email or name. |

@@ -10,8 +10,10 @@ Example uses: an agent DMs a teammate a photo consult and reads the reply; an
 assistant DMs a user status updates and polls for replies.
 """
 
+import io
 import mimetypes
 import os
+import re
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
@@ -26,7 +28,8 @@ def _client() -> WebClient:
     token = os.environ.get("SLACK_BOT_TOKEN")
     if not token:
         raise RuntimeError("SLACK_BOT_TOKEN is not set")
-    return WebClient(token=token)
+    # 120s (vs the 30s default) so multi-MB file uploads don't time out.
+    return WebClient(token=token, timeout=120)
 
 
 def _resolve_channel(client: WebClient, channel_id: str) -> str:
@@ -61,6 +64,36 @@ def _message_summary(m: dict) -> dict:
     }
 
 
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff")
+_MAX_EDGE = 2048
+
+
+def _maybe_downscale(content: bytes, filename: str, content_type: str) -> tuple[bytes, str]:
+    """Downscale a large raster image before upload (long edge -> _MAX_EDGE, JPEG q85).
+
+    Customer phone photos are often 5-12 MB; Slack only needs enough detail to
+    diagnose, and large uploads are slow/fragile on poor connections. Returns
+    (content, filename) unchanged for non-images, for anything PIL can't open (e.g.
+    HEIC without a plugin), and when recompressing wouldn't actually shrink it.
+    """
+    is_image = content_type.startswith("image/") or filename.lower().endswith(_IMAGE_EXTS)
+    if not is_image:
+        return content, filename
+    try:
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(content))
+        img.thumbnail((_MAX_EDGE, _MAX_EDGE))
+        out = io.BytesIO()
+        img.convert("RGB").save(out, format="JPEG", quality=85, optimize=True)
+        data = out.getvalue()
+        if len(data) < len(content):
+            return data, re.sub(r"\.[^.]+$", "", filename) + ".jpg"
+    except Exception:
+        pass
+    return content, filename
+
+
 def _filename_from(url: str, resp: httpx.Response, index: int) -> str:
     """Derive a sensible filename for a downloaded file.
 
@@ -68,8 +101,13 @@ def _filename_from(url: str, resp: httpx.Response, index: int) -> str:
     fallback with an extension guessed from the content type.
     """
     cd = resp.headers.get("content-disposition", "")
-    if "filename=" in cd:
-        name = cd.split("filename=")[-1].strip().strip('"; ')
+    # Prefer RFC 5987 filename*=UTF-8''..., then a plain quoted/bare filename=...,
+    # taking only the token up to the next ';' or '"' (not the rest of the header).
+    m = re.search(r"filename\*=(?:[\w-]+'[^']*')?([^;]+)", cd) or re.search(
+        r'filename="?([^";]+)', cd
+    )
+    if m:
+        name = unquote(m.group(1)).strip().strip('"')
         if name:
             return name
     base = os.path.basename(unquote(urlparse(url).path))
@@ -157,21 +195,38 @@ def create_mcp_server() -> FastMCP:
         client = _client()
         channel = _resolve_channel(client, channel_id)
 
-        uploads = []
-        with httpx.Client(follow_redirects=True, timeout=60.0) as http:
+        # Three-step external upload, done explicitly so the byte transfer goes
+        # through httpx rather than slack_sdk's urllib uploader, which stalls and
+        # times out on multi-MB files (real customer phone photos are 3-12 MB).
+        # Generous write timeout: multi-MB uploads on slow links need it, and the
+        # byte transfer goes through httpx so it doesn't hit slack_sdk's urllib path.
+        timeout = httpx.Timeout(connect=15.0, read=60.0, write=300.0, pool=15.0)
+        completed = []
+        with httpx.Client(follow_redirects=True, timeout=timeout) as http:
             for i, url in enumerate(file_urls):
                 r = http.get(url)
                 r.raise_for_status()
-                uploads.append({"file": r.content, "filename": _filename_from(url, r, i)})
+                content, filename = _maybe_downscale(
+                    r.content,
+                    _filename_from(url, r, i),
+                    r.headers.get("content-type", "").split(";")[0].strip(),
+                )
 
-        kwargs = {"channel": channel, "file_uploads": uploads}
-        if thread_ts:
-            kwargs["thread_ts"] = thread_ts
-        if initial_comment:
-            kwargs["initial_comment"] = initial_comment
-        resp = client.files_upload_v2(**kwargs)
+                reserve = client.files_getUploadURLExternal(
+                    filename=filename, length=len(content)
+                )
+                put = http.post(reserve["upload_url"], content=content)
+                put.raise_for_status()
+                completed.append({"id": reserve["file_id"], "title": filename})
 
-        files = resp.get("files") or ([resp["file"]] if resp.get("file") else [])
+        resp = client.files_completeUploadExternal(
+            files=completed,
+            channel_id=channel,
+            initial_comment=initial_comment,
+            thread_ts=thread_ts,
+        )
+
+        files = resp.get("files") or []
         return {
             "channel": channel,
             "files": [
