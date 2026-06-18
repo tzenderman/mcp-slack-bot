@@ -288,6 +288,40 @@ def create_mcp_server() -> FastMCP:
         return [_message_summary(m) for m in resp.get("messages", [])]
 
     @mcp.tool()
+    def slack_read_channel(
+        channel_id: str,
+        oldest: Optional[str] = None,
+        latest: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Read a channel's message history, newest first — for deeper recall.
+
+        Use this when you need MORE of a channel's discussion than the recent
+        window you were seeded with — e.g. "the thing we talked about 5 days ago".
+        Pass ``oldest`` (and optionally ``latest``) as Unix timestamps to page back
+        in time; raise ``limit`` to pull more at once.
+
+        Args:
+            channel_id: Channel ID (C…), DM channel ID (D…), or a user ID (U…) to
+                resolve to that user's DM.
+            oldest: Optional Unix ts; only return messages at/after this time.
+            latest: Optional Unix ts; only return messages at/before this time.
+            limit: Max messages to return (default 100).
+
+        Returns a list of messages (newest first) with user, bot_id, username,
+        text, ts.
+        """
+        client = _client()
+        channel = _resolve_channel(client, channel_id)
+        kwargs = {"channel": channel, "limit": limit}
+        if oldest:
+            kwargs["oldest"] = oldest
+        if latest:
+            kwargs["latest"] = latest
+        resp = client.conversations_history(**kwargs)
+        return [_message_summary(m) for m in resp.get("messages", [])]
+
+    @mcp.tool()
     def slack_search_users(query: str) -> list[dict]:
         """Find Slack users by email or name.
 
