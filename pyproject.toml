@@ -6,8 +6,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Tim Zenderman" }]
 license = { text = "MIT" }
+# fastmcp is upper-bounded on purpose: an unbounded SDK range across a major
+# boundary is how mcp-intercom/mcp-shipstation broke (mcp>=1.26.0 resolved to
+# 2.0.0, which removed mcp.server.fastmcp — the servers then registered zero
+# tools, silently). Verified against fastmcp 3.4.5; re-verify before raising.
 dependencies = [
-    "fastmcp>=2.13.0",
+    "fastmcp>=2.13.0,<4",
     "slack-sdk>=3.33.0",
     "httpx>=0.28.1",
     "python-dotenv>=1.0.0",
