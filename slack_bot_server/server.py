@@ -14,6 +14,9 @@ import io
 import mimetypes
 import os
 import re
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
@@ -68,30 +71,165 @@ _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"
 _MAX_EDGE = 2048
 
 
-def _maybe_downscale(content: bytes, filename: str, content_type: str) -> tuple[bytes, str]:
-    """Downscale a large raster image before upload (long edge -> _MAX_EDGE, JPEG q85).
+def _compress_threshold() -> int:
+    """Size above which a file is treated as awkward to send (default 8 MB).
 
-    Customer phone photos are often 5-12 MB; Slack only needs enough detail to
-    diagnose, and large uploads are slow/fragile on poor connections. Returns
-    (content, filename) unchanged for non-images, for anything PIL can't open (e.g.
-    HEIC without a plugin), and when recompressing wouldn't actually shrink it.
+    Below this, a file is passed through byte-exact. The old behaviour
+    recompressed *any* image whenever the result happened to be smaller, which
+    silently re-encoded artifacts nobody wanted touched — a 204 KB product photo
+    came back as a different JPEG, and transparent PNGs came back opaque.
     """
-    is_image = content_type.startswith("image/") or filename.lower().endswith(_IMAGE_EXTS)
-    if not is_image:
-        return content, filename
+    return int(os.environ.get("SLACK_UPLOAD_COMPRESS_THRESHOLD_BYTES", 8 * 1024 * 1024))
+
+
+def _is_image(filename: str, content_type: str) -> bool:
+    return (content_type or "").startswith("image/") or filename.lower().endswith(_IMAGE_EXTS)
+
+
+@dataclass
+class _Prepared:
+    """A file resolved and ready to hand to Slack."""
+    content: bytes
+    filename: str
+    content_type: str
+
+
+@dataclass
+class _Oversized:
+    """A file too big to send comfortably, awaiting a human's yes to compress."""
+    filename: str
+    size_bytes: int
+
+
+def _compress_image(content: bytes, filename: str) -> tuple[bytes, str]:
+    """Shrink an image: long edge -> _MAX_EDGE, then re-encode.
+
+    Transparency is preserved — an image with an alpha channel re-encodes as PNG,
+    never JPEG. The previous `convert("RGB")` flattened alpha silently, which is
+    exactly wrong for the transparent product assets the design work produces.
+
+    Returns the original unchanged if PIL can't open it (e.g. HEIC without a
+    plugin) or if re-encoding wouldn't actually save anything.
+    """
     try:
         from PIL import Image
 
         img = Image.open(io.BytesIO(content))
         img.thumbnail((_MAX_EDGE, _MAX_EDGE))
         out = io.BytesIO()
-        img.convert("RGB").save(out, format="JPEG", quality=85, optimize=True)
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            img.save(out, format="PNG", optimize=True)
+            new_name = re.sub(r"\.[^.]+$", "", filename) + ".png"
+        else:
+            img.convert("RGB").save(out, format="JPEG", quality=85, optimize=True)
+            new_name = re.sub(r"\.[^.]+$", "", filename) + ".jpg"
         data = out.getvalue()
         if len(data) < len(content):
-            return data, re.sub(r"\.[^.]+$", "", filename) + ".jpg"
+            return data, new_name
     except Exception:
         pass
     return content, filename
+
+
+def _prepare_one(
+    content: bytes, filename: str, content_type: str, compress: str
+) -> tuple[Optional[_Prepared], Optional[_Oversized]]:
+    """Decide what happens to one file. Returns (prepared, oversized) — exactly
+    one is non-None.
+
+    Nothing under the threshold is ever altered. Over it, an image is either
+    offered up for consent ("ask", the default), compressed outright ("auto",
+    for unattended flows like the technician photo consults), or sent as-is
+    ("never"). A non-image is always sent as-is: there is nothing to compress,
+    so asking would be a dead end.
+    """
+    if compress not in ("ask", "auto", "never"):
+        raise ValueError(f"compress must be 'ask', 'auto' or 'never' — got {compress!r}")
+
+    oversized = len(content) > _compress_threshold()
+    if not oversized or not _is_image(filename, content_type) or compress == "never":
+        return _Prepared(content, filename, content_type), None
+
+    if compress == "ask":
+        return None, _Oversized(filename, len(content))
+
+    data, new_name = _compress_image(content, filename)
+    return _Prepared(data, new_name, content_type), None
+
+
+def _consent_message(oversized: list["_Oversized"]) -> str:
+    """The line the agent relays to the human before anything is re-encoded."""
+    names = ", ".join(f"{o.filename} ({o.size_bytes / (1024 * 1024):.1f} MB)" for o in oversized)
+    plural = "these files are" if len(oversized) > 1 else "this file is"
+    them = "them" if len(oversized) > 1 else "it"
+    return (
+        f"{names} — {plural} a bit too big for sending. "
+        f"Can I compress {them} just for this message? "
+        f"I'll still keep the original for later."
+    )
+
+
+_CREDENTIAL_NAMES = {".env", ".netrc", ".npmrc", ".pgpass", "credentials"}
+_CREDENTIAL_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx", ".keystore", ".jks")
+_CREDENTIAL_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_CREDENTIAL_SUBSTRINGS = ("secret", "credential", "passwd", "password")
+
+
+def _looks_like_a_credential(name: str) -> bool:
+    low = name.lower()
+    return (
+        low in _CREDENTIAL_NAMES
+        or low.endswith(_CREDENTIAL_SUFFIXES)
+        or low.startswith(_CREDENTIAL_PREFIXES)
+        or any(s in low for s in _CREDENTIAL_SUBSTRINGS)
+    )
+
+
+def _allowed_roots() -> list[Path]:
+    """Directories a local upload may read from.
+
+    Accepting `file_paths` turns this tool into "read a file and post it to
+    Slack", so it is confined to where agents put artifacts. Override with
+    SLACK_UPLOAD_ALLOWED_ROOTS (os.pathsep-separated).
+    """
+    raw = os.environ.get("SLACK_UPLOAD_ALLOWED_ROOTS", "")
+    if raw:
+        return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p]
+    roots = [Path(tempfile.gettempdir()).resolve()]
+    workspace = os.environ.get("WORKSPACE_ROOT")
+    if workspace:
+        team = Path(workspace).expanduser() / "team"
+        roots += [(team / "runtime").resolve(), (team / "agents").resolve()]
+    return roots
+
+
+def _load_local_file(path: str) -> tuple[bytes, str, str]:
+    """Read a local file for upload, refusing anything out of bounds.
+
+    Resolves symlinks *before* the containment check, so a link inside an
+    allowed root cannot smuggle out a path from outside it.
+    """
+    resolved = Path(path).expanduser().resolve()
+    roots = _allowed_roots()
+    if not any(resolved == r or r in resolved.parents for r in roots):
+        raise ValueError(
+            f"{path!r} is outside the allowed upload roots "
+            f"({', '.join(str(r) for r in roots)})"
+        )
+    if _looks_like_a_credential(resolved.name):
+        raise ValueError(f"{resolved.name!r} looks like a credential file — refusing to upload it")
+    if not resolved.is_file():
+        raise ValueError(f"{path!r} is not a readable file")
+
+    content_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+    return resolved.read_bytes(), resolved.name, content_type
+
+
+def _validate_sources(
+    file_urls: Optional[list[str]], file_paths: Optional[list[str]]
+) -> None:
+    if not file_urls and not file_paths:
+        raise ValueError("Provide at least one of file_urls or file_paths")
 
 
 def _filename_from(url: str, resp: httpx.Response, index: int) -> str:
@@ -173,51 +311,91 @@ def create_mcp_server() -> FastMCP:
     @mcp.tool()
     def slack_upload_files(
         channel_id: str,
-        file_urls: list[str],
+        file_urls: Optional[list[str]] = None,
+        file_paths: Optional[list[str]] = None,
         thread_ts: Optional[str] = None,
         initial_comment: Optional[str] = None,
+        compress: str = "ask",
     ) -> dict:
-        """Download files from URLs and upload them to Slack as real files.
+        """Upload files to Slack as real files, from URLs and/or local paths.
 
         Unlike posting URL links (which 403 once the source signed URL expires),
-        files uploaded here are hosted by Slack and never expire. Use this for
-        files behind short-lived signed URLs that would otherwise stop loading.
+        files uploaded here are hosted by Slack and never expire.
+
+        Use `file_paths` for an artifact you produced on this machine — it goes
+        straight from disk to Slack, with no public URL or intermediate storage.
+
+        Files are uploaded byte-exact. Nothing is ever re-encoded behind the
+        user's back: if a file is too big to send comfortably, this returns
+        `status="needs_consent"` and uploads NOTHING. Relay the returned
+        `message` to the user; if they agree, call again with compress="auto".
 
         Args:
             channel_id: Channel/DM ID, or a user ID (U…) to upload into that DM.
             file_urls: Source URLs to download and re-upload.
+            file_paths: Local file paths to upload. Restricted to the agent
+                artifact roots and screened for credential-shaped filenames.
             thread_ts: Optional parent message ts to attach the files in a thread.
             initial_comment: Optional message posted alongside the files.
+            compress: "ask" (default — never converts, asks first), "auto"
+                (compress oversized images without asking; for unattended flows
+                such as the technician photo consults), or "never" (always send
+                as-is). Transparency is preserved in every mode.
 
-        Returns the resolved channel and a list of uploaded files (id, name,
-        permalink).
+        Returns either
+            {"status": "uploaded", "channel": ..., "files": [...]}
+        or
+            {"status": "needs_consent", "message": ..., "files": [...]}
         """
+        _validate_sources(file_urls, file_paths)
         client = _client()
         channel = _resolve_channel(client, channel_id)
 
-        # Three-step external upload, done explicitly so the byte transfer goes
-        # through httpx rather than slack_sdk's urllib uploader, which stalls and
-        # times out on multi-MB files (real customer phone photos are 3-12 MB).
         # Generous write timeout: multi-MB uploads on slow links need it, and the
         # byte transfer goes through httpx so it doesn't hit slack_sdk's urllib path.
         timeout = httpx.Timeout(connect=15.0, read=60.0, write=300.0, pool=15.0)
-        completed = []
+        prepared: list[_Prepared] = []
+        pending: list[_Oversized] = []
+
         with httpx.Client(follow_redirects=True, timeout=timeout) as http:
-            for i, url in enumerate(file_urls):
+            for i, url in enumerate(file_urls or []):
                 r = http.get(url)
                 r.raise_for_status()
-                content, filename = _maybe_downscale(
+                ok, big = _prepare_one(
                     r.content,
                     _filename_from(url, r, i),
                     r.headers.get("content-type", "").split(";")[0].strip(),
+                    compress,
                 )
+                (prepared if ok else pending).append(ok or big)
 
+            for path in file_paths or []:
+                content, filename, ctype = _load_local_file(path)
+                ok, big = _prepare_one(content, filename, ctype, compress)
+                (prepared if ok else pending).append(ok or big)
+
+            # All-or-nothing: uploading half now and half after the user answers
+            # would scatter one delivery across two messages.
+            if pending:
+                return {
+                    "status": "needs_consent",
+                    "message": _consent_message(pending),
+                    "files": [
+                        {"name": o.filename, "size_bytes": o.size_bytes} for o in pending
+                    ],
+                }
+
+            # Three-step external upload, done explicitly so the byte transfer goes
+            # through httpx rather than slack_sdk's urllib uploader, which stalls and
+            # times out on multi-MB files (real customer phone photos are 3-12 MB).
+            completed = []
+            for item in prepared:
                 reserve = client.files_getUploadURLExternal(
-                    filename=filename, length=len(content)
+                    filename=item.filename, length=len(item.content)
                 )
-                put = http.post(reserve["upload_url"], content=content)
+                put = http.post(reserve["upload_url"], content=item.content)
                 put.raise_for_status()
-                completed.append({"id": reserve["file_id"], "title": filename})
+                completed.append({"id": reserve["file_id"], "title": item.filename})
 
         resp = client.files_completeUploadExternal(
             files=completed,
@@ -228,6 +406,7 @@ def create_mcp_server() -> FastMCP:
 
         files = resp.get("files") or []
         return {
+            "status": "uploaded",
             "channel": channel,
             "files": [
                 {"id": f.get("id"), "name": f.get("name"), "permalink": f.get("permalink")}

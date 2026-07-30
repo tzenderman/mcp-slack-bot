@@ -16,13 +16,48 @@ hard parts (the `files_upload_v2` external-upload flow, retries, pagination) are
 | Tool | What it does |
 |---|---|
 | `slack_send_message(channel_id, text, thread_ts?, username?, icon_emoji?)` | Post as the bot; optional per-message display name (e.g. "JP Support Agent"). |
-| `slack_upload_files(channel_id, file_urls[], thread_ts?, initial_comment?)` | Download URLs and upload as Slack files that never expire. Large images are downscaled (~2048px, JPEG q85) for reliable transfer. |
+| `slack_upload_files(channel_id, file_urls[]?, file_paths[]?, thread_ts?, initial_comment?, compress?)` | Upload as Slack files that never expire, from URLs and/or local paths. Files go up byte-exact; oversized images prompt for consent before any re-encoding. |
 | `slack_read_thread(channel_id, thread_ts)` | Read a thread's parent + all replies. |
 | `slack_read_dm(channel_id, oldest?, limit?)` | Read recent DM/channel history (PA inbound polling). |
 | `slack_search_users(query)` | Resolve users by email or name. |
 
 Anywhere `channel_id` is accepted you may pass a user ID (`U…`) and it auto-resolves to
 that user's DM channel.
+
+### Uploading files
+
+`file_paths` sends an artifact straight from this machine's disk to Slack — no public
+URL, no intermediate storage. `file_urls` fetches and re-uploads. Both may be combined.
+
+**Nothing is re-encoded without being asked.** Files upload byte-exact. If one is too big
+to send comfortably, the call uploads *nothing* and returns:
+
+```json
+{"status": "needs_consent",
+ "message": "huge.jpg (11.4 MB) — this file is a bit too big for sending. Can I compress
+             it just for this message? I'll still keep the original for later.",
+ "files": [{"name": "huge.jpg", "size_bytes": 11962567}]}
+```
+
+Relay that message; if the user agrees, call again with `compress="auto"`. Consent is
+all-or-nothing across a batch, so one delivery never arrives split in two.
+
+- `compress="ask"` (default) — never converts; asks first.
+- `compress="auto"` — compress oversized images without asking. For unattended flows
+  (e.g. the technician photo consults), where there is no human in the loop.
+- `compress="never"` — always send as-is.
+
+Transparency is preserved in every mode: an image with an alpha channel re-encodes as
+PNG, never JPEG.
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `SLACK_UPLOAD_COMPRESS_THRESHOLD_BYTES` | `8388608` (8 MB) | Above this, a file is "too big to send". |
+| `SLACK_UPLOAD_ALLOWED_ROOTS` | temp dir, plus `$WORKSPACE_ROOT/team/{runtime,agents}` | `os.pathsep`-separated roots `file_paths` may read from. |
+
+`file_paths` is confined to those roots (symlinks resolved first) and refuses
+credential-shaped filenames — `.env`, `*.pem`, `id_ed25519`, and similar — so an agent
+globbing a directory can't put secrets in a channel.
 
 ## Setup
 
